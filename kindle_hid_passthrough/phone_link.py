@@ -40,6 +40,7 @@ ATT_MTU = 517
 MAX_ATT_VALUE = 512
 WRITE_TIMEOUT = 15.0
 END_TIMEOUT = 5.0
+CLIENT_POLL = 0.2    # how often to check, while opening, that the client is still there
 SCAN_START_RETRIES = 3
 SCAN_START_RETRY_DELAY = 0.5
 
@@ -517,6 +518,24 @@ class PhoneLinkServer:
     def state_list(self) -> list:
         return [self._session.state_dict()] if self._session else []
 
+    async def wait_idle(self, grace: float, limit: float) -> bool:
+        """Before the radio goes: let a session that is open, or that starts
+        within `grace` seconds, run to its end. Returns True once idle, or
+        False if a session is still open after `limit` seconds."""
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        while True:
+            elapsed = loop.time() - start
+            session = self._session
+            if session is not None:
+                if elapsed >= limit:
+                    return False
+                await asyncio.wait({session.task}, timeout=limit - elapsed)
+            elif elapsed >= grace:
+                return True
+            else:
+                await asyncio.sleep(min(0.1, grace - elapsed))
+
     async def _until_ended(self, session: _Session, coro):
         """Run coro unless the session is ended first, which raises _Ended."""
         work = asyncio.ensure_future(coro)
@@ -530,6 +549,13 @@ class PhoneLinkServer:
         work.cancel()
         await asyncio.gather(work, return_exceptions=True)
         raise _Ended(session.end_reason)
+
+    @staticmethod
+    async def _watch_client(session: _Session, reader):
+        """End the session once the client has closed its side."""
+        while not reader.at_eof():
+            await asyncio.sleep(CLIENT_POLL)
+        session.end('client_closed')
 
     def _set_active(self, session: _Session, active: bool):
         host = session.host
@@ -555,7 +581,13 @@ class PhoneLinkServer:
             session.link = BleLink(host, handshake, self.registry, pending.append)
             log.info(f"[Link] Session for {handshake.service} "
                      f"(pair={handshake.pair}, timeout={handshake.timeout:g}s)")
-            await self._until_ended(session, self._open(session.link, handshake))
+            # Nothing reads the socket while opening, so watch for the client
+            # leaving: else its session holds the radio until the timeout.
+            watch = asyncio.ensure_future(self._watch_client(session, reader))
+            try:
+                await self._until_ended(session, self._open(session.link, handshake))
+            finally:
+                watch.cancel()
 
             link = session.link
             await self._send(writer, (json.dumps({

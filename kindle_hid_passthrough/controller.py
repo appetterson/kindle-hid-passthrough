@@ -19,6 +19,12 @@ from logging_utils import errstr
 
 logger = logging.getLogger(__name__)
 
+# KOReader pushes reading progress over the phone link as the screensaver
+# comes up, at the same powerd event that makes a Broadcom Kindle release BT.
+# Give a session that long to start, and that long in all to finish.
+PHONE_LINK_SLEEP_GRACE = 3.0
+PHONE_LINK_SLEEP_HOLD = 15.0
+
 __all__ = ['DaemonController']
 
 
@@ -251,11 +257,21 @@ class DaemonController:
                 return
             if self.daemon._suspended:
                 return
+            if event == 'goingToScreenSaver':
+                await self._let_phone_link_finish()
             logger.info(f"System suspend ({event}): releasing BT")
             self._suspended_by_system = True
             await self.daemon.suspend()
             if not keeps_radio:
                 chip().power_off()
+
+    async def _let_phone_link_finish(self):
+        """Hold BT while a phone link session about to start, or open, ends."""
+        link = getattr(self.daemon, 'phone_link', None)
+        if link is None:
+            return
+        if not await link.wait_idle(PHONE_LINK_SLEEP_GRACE, PHONE_LINK_SLEEP_HOLD):
+            logger.info("Phone link session still open; releasing BT anyway")
 
     def on_system_resume(self, event):
         """From power monitor thread: re-warm BT after wake."""

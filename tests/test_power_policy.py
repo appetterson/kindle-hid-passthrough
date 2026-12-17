@@ -28,6 +28,19 @@ class FakeDaemon:
         self._suspended = False
 
 
+class FakePhoneLink:
+    """Records when the controller lets a phone link session finish."""
+
+    def __init__(self, daemon):
+        self.daemon = daemon
+        self.waits = []
+
+    async def wait_idle(self, grace, limit):
+        self.daemon.calls.append('wait_idle')
+        self.waits.append((grace, limit))
+        return True
+
+
 class FakeChip:
     def __init__(self, survives_suspend):
         self.survives_suspend = survives_suspend
@@ -37,9 +50,10 @@ class FakeChip:
         self.calls.append('power_off')
 
 
-def drive(survives_suspend, events):
+def drive(survives_suspend, events, phone_link=False):
     """Feed powerd events to a fresh controller; return (daemon, chip)."""
     daemon = FakeDaemon()
+    daemon.phone_link = FakePhoneLink(daemon) if phone_link else None
     chip = FakeChip(survives_suspend)
     controller_mod.chip = lambda: chip
 
@@ -84,6 +98,30 @@ def test_mtk_resumes_once_when_both_wake_events_arrive():
 def test_mtk_resumes_when_only_the_screensaver_wake_arrives():
     daemon, _ = drive(True, ['readyToSuspend', 'outOfScreenSaver'])
     assert daemon.calls == ['suspend', 'resume'], daemon.calls
+
+
+def test_broadcom_lets_a_phone_link_push_finish_before_releasing_bt():
+    # KOReader pushes progress over the phone link as the screensaver comes
+    # up, at the same powerd event that makes us release BT.
+    daemon, chip = drive(False, ['goingToScreenSaver', 'outOfScreenSaver'],
+                         phone_link=True)
+    assert daemon.calls == ['wait_idle', 'suspend', 'resume'], daemon.calls
+    grace, limit = daemon.phone_link.waits[0]
+    assert 0 < grace <= limit, (grace, limit)
+    assert chip.calls == ['power_off'], chip.calls
+
+
+def test_no_phone_link_wait_without_phone_link():
+    daemon, _ = drive(False, ['goingToScreenSaver'])
+    assert daemon.calls == ['suspend'], daemon.calls
+
+
+def test_mtk_real_suspend_does_not_wait_for_the_phone_link():
+    # The radio stayed up across the screensaver, so any push has had its
+    # chance; readyToSuspend means the system sleeps now.
+    daemon, _ = drive(True, ['goingToScreenSaver', 'readyToSuspend'],
+                      phone_link=True)
+    assert daemon.calls == ['suspend'], daemon.calls
 
 
 def main():

@@ -435,6 +435,71 @@ def test_suspend_while_connecting_answers_unavailable(server):
     asyncio.run(run())
 
 
+def test_wait_idle_without_a_session_returns_after_the_grace(server):
+    async def run():
+        srv = await start(server.make())
+        started = time.monotonic()
+        assert await srv.wait_idle(grace=0.2, limit=2.0) is True
+        assert 0.2 <= time.monotonic() - started < 1.0
+        await srv.close()
+    asyncio.run(run())
+
+
+def test_wait_idle_waits_for_a_session_that_starts_in_the_grace(server):
+    async def run():
+        srv = await start(server.make())
+        waiting = asyncio.ensure_future(srv.wait_idle(grace=1.0, limit=5.0))
+        await asyncio.sleep(0.1)
+        reader, writer, reply = await connect(srv)   # the push on sleep
+        assert reply["ok"]
+        await asyncio.sleep(0.3)
+        assert not waiting.done()                    # still open: hold BT
+        writer.close()                               # push done
+        assert await asyncio.wait_for(waiting, 2) is True
+        assert not srv.state_list()
+        await srv.close()
+    asyncio.run(run())
+
+
+def test_wait_idle_gives_up_at_the_limit(server):
+    async def hang(link):
+        await asyncio.sleep(10)
+
+    async def run():
+        FakeLink.open_hook = hang
+        srv = await start(server.make())
+        reader, writer = await asyncio.open_connection('127.0.0.1', srv.port)
+        writer.write(handshake_line())
+        await until(lambda: srv.state_list())
+        started = time.monotonic()
+        assert await srv.wait_idle(grace=0.1, limit=0.5) is False
+        assert 0.5 <= time.monotonic() - started < 1.5
+        await srv.close()
+    asyncio.run(run())
+
+
+def test_client_leaving_while_connecting_frees_the_session(server):
+    # KOReader cancels a push still connecting when the Kindle goes to sleep.
+    # Its session must not hold the radio, or the push on sleep gets busy.
+    async def slow_connect(link):
+        await asyncio.sleep(10)
+
+    async def run():
+        FakeLink.open_hook = slow_connect
+        srv = await start(server.make())
+        reader, writer = await asyncio.open_connection('127.0.0.1', srv.port)
+        writer.write(handshake_line())
+        await writer.drain()
+        await until(lambda: srv.state_list())
+        writer.close()
+        started = time.monotonic()
+        assert await srv.wait_idle(grace=0.1, limit=3.0) is True
+        assert time.monotonic() - started < 1.0
+        assert FakeLink.last.closed
+        await srv.close()
+    asyncio.run(run())
+
+
 # ==================== RADIO SHARING ====================
 
 def test_exclusive_radio_flags_the_wait_and_clears_it():

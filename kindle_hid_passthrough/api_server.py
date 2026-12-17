@@ -24,6 +24,7 @@ session is dropped; without it, every session is dropped.
 
 import json
 import os
+import re
 import socket
 import subprocess
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -35,6 +36,7 @@ from config import Protocol, config, get_version, normalize_addr
 __all__ = ['APIServer', 'RequestHandler', 'PORT']
 
 PORT = 8321
+_ADDR_RE = re.compile(r'^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$')
 UPSTART_CONF = '/etc/upstart/hid-passthrough.conf'
 
 
@@ -92,6 +94,10 @@ class RequestHandler(BaseHTTPRequestHandler):
                 self._handle_devices()
             case '/remove':
                 self._handle_remove(param('addr'))
+            case '/phone-link/peers':
+                self._send_json({"ok": True, **self._controller.phone_link_peers()})
+            case '/phone-link/remove':
+                self._handle_phone_link_remove(param('addr'))
             case '/clear-cache':
                 self._handle_clear_cache()
             case '/autostart':
@@ -166,6 +172,21 @@ class RequestHandler(BaseHTTPRequestHandler):
     def _handle_devices(self):
         status = self._controller.get_status()
         self._send_json({"ok": True, "devices": status["devices"]})
+
+    def _handle_phone_link_remove(self, address):
+        if not address or not _ADDR_RE.match(address):
+            self._send_json({"ok": False, "error": "bad_address"})
+            return
+        try:
+            result = self._controller.request_phone_link_remove(address)
+        except Exception as e:
+            self._send_json({"ok": False, "error": "internal", "message": str(e)})
+            return
+        if result["removed"]:
+            self._send_json({"ok": True, "address": normalize_addr(address),
+                             "keys_removed": result["keys_removed"]})
+        else:
+            self._send_json({"ok": False, "error": result["error"]})
 
     def _handle_remove(self, address):
         if not address:

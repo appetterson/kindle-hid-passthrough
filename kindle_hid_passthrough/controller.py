@@ -281,6 +281,46 @@ class DaemonController:
             self.request_disconnect(address=address)
         return result
 
+    # ---- Phone link peers ----
+
+    def phone_link_peers(self) -> dict:
+        """Phone link state and bonded peers. Called from the HTTP thread."""
+        link = self.daemon.phone_link
+        if link is None:
+            return {"enabled": False, "available": False, "peers": []}
+        return {
+            "enabled": True,
+            "available": self.daemon.phone_link_host() is not None,
+            "peers": sorted(link.registry.load()),
+        }
+
+    def request_phone_link_remove(self, address: str, timeout: float = 15.0) -> dict:
+        """Forget a phone link peer and wait for the result. HTTP thread."""
+        if self.daemon.phone_link is None:
+            return {"removed": False, "error": "phone_link_disabled"}
+        future = asyncio.run_coroutine_threadsafe(
+            self._do_phone_link_remove(normalize_addr(address)), self.loop)
+        return future.result(timeout=timeout)
+
+    async def _do_phone_link_remove(self, address: str) -> dict:
+        link = self.daemon.phone_link
+        if address not in link.registry:
+            return {"removed": False, "error": "not_found"}
+        if any(s.get("address") == address for s in link.state_list()):
+            await link.end_all('removed')
+        # Key first: a key left without its registry entry would look like
+        # an HID device to the host.
+        keys_removed = config.remove_pairing_key(address)
+        link.registry.remove(address)
+        host = self.daemon.phone_link_host()
+        if host is not None:
+            try:
+                await host.refresh_resolving_list()
+            except Exception as e:
+                logger.warning(f"Resolving list refresh failed: {errstr(e)}")
+        logger.info(f"Phone link peer {address} removed (keys_removed={keys_removed})")
+        return {"removed": True, "keys_removed": keys_removed}
+
     # ---- Clear Cache ----
 
     def request_clear_cache(self) -> int:

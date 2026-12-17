@@ -207,6 +207,19 @@ class PeerRegistry:
         if address in peers:
             return
         peers.add(address)
+        self._save(peers)
+
+    def remove(self, address: str) -> bool:
+        """Forget a peer. True if it was listed."""
+        peers = self.load()
+        address = normalize_addr(address)
+        if address not in peers:
+            return False
+        peers.discard(address)
+        self._save(peers)
+        return True
+
+    def _save(self, peers: set):
         tmp = self.path + '.tmp'
         with open(tmp, 'w') as f:
             json.dump(sorted(peers), f)

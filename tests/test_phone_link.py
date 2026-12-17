@@ -127,6 +127,88 @@ def test_registry_adds_once_and_survives_garbage(tmp_path):
     assert registry.load() == set()
 
 
+def test_registry_remove(tmp_path):
+    registry = PeerRegistry(str(tmp_path / "peers.json"))
+    registry.add(PHONE)
+    registry.add("11:22:33:44:55:66")
+    assert registry.remove(PHONE.lower()) is True
+    assert registry.load() == {"11:22:33:44:55:66"}
+    assert registry.remove(PHONE) is False
+
+
+# ==================== PEER REMOVAL (controller) ====================
+
+class _RemovalHost:
+    def __init__(self):
+        self.refreshed = 0
+
+    async def refresh_resolving_list(self):
+        self.refreshed += 1
+
+
+class _RemovalLink:
+    def __init__(self, registry, active=None):
+        self.registry = registry
+        self.active = active
+        self.ended = []
+
+    def state_list(self):
+        return [{"address": self.active}] if self.active else []
+
+    async def end_all(self, reason):
+        self.ended.append(reason)
+        self.active = None
+
+
+def _removal_setup(monkeypatch, tmp_path, active=None, host=True):
+    from config import config
+    import controller as controller_mod
+    keys = tmp_path / "pairing_keys.json"
+    keys.write_text(json.dumps({"__DEFAULT__": {PHONE + "/P": {"ltk": "x"},
+                                                "AA:AA:AA:AA:AA:AA": {"ltk": "y"}}}))
+    monkeypatch.setattr(config, 'pairing_keys_file', str(keys))
+    registry = PeerRegistry(str(tmp_path / "peers.json"))
+    registry.add(PHONE)
+    radio = _RemovalHost() if host else None
+    daemon = types.SimpleNamespace(phone_link=_RemovalLink(registry, active),
+                                   phone_link_host=lambda: radio)
+    return controller_mod.DaemonController(daemon), daemon, radio, keys
+
+
+def test_remove_peer_drops_bond_registry_and_session(monkeypatch, tmp_path):
+    ctl, daemon, radio, keys = _removal_setup(monkeypatch, tmp_path, active=PHONE)
+    assert ctl.phone_link_peers() == {"enabled": True, "available": True, "peers": [PHONE]}
+
+    result = asyncio.run(ctl._do_phone_link_remove(PHONE))
+    assert result == {"removed": True, "keys_removed": True}
+    assert daemon.phone_link.ended == ['removed']
+    assert daemon.phone_link.registry.load() == set()
+    assert list(json.loads(keys.read_text())["__DEFAULT__"]) == ["AA:AA:AA:AA:AA:AA"]
+    assert radio.refreshed == 1
+
+
+def test_remove_unknown_peer_and_other_session_untouched(monkeypatch, tmp_path):
+    ctl, daemon, radio, _ = _removal_setup(monkeypatch, tmp_path, active="11:22:33:44:55:66")
+    assert asyncio.run(ctl._do_phone_link_remove("AA:AA:AA:AA:AA:AA")) == \
+        {"removed": False, "error": "not_found"}
+    assert asyncio.run(ctl._do_phone_link_remove(PHONE))["removed"] is True
+    assert daemon.phone_link.ended == []
+
+
+def test_remove_peer_while_bluetooth_down(monkeypatch, tmp_path):
+    ctl, daemon, _, _ = _removal_setup(monkeypatch, tmp_path, host=False)
+    assert ctl.phone_link_peers()["available"] is False
+    assert asyncio.run(ctl._do_phone_link_remove(PHONE))["removed"] is True
+
+
+def test_peers_when_phone_link_disabled():
+    import controller as controller_mod
+    daemon = types.SimpleNamespace(phone_link=None, phone_link_host=lambda: None)
+    ctl = controller_mod.DaemonController(daemon)
+    assert ctl.phone_link_peers() == {"enabled": False, "available": False, "peers": []}
+    assert ctl.request_phone_link_remove(PHONE) == {"removed": False, "error": "phone_link_disabled"}
+
+
 # ==================== SESSIONS ====================
 
 class FakeLink:

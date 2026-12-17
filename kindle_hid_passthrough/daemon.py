@@ -17,6 +17,7 @@ from config import config, get_version
 from controller import DaemonController
 from host import HIDHost
 from logging_utils import errstr, log, setup_daemon_logging
+from phone_link import PeerRegistry, PhoneLinkServer
 from power_monitor import PowerMonitor
 from scanner import Scanner
 
@@ -37,19 +38,38 @@ class HIDDaemon:
         self._paired_host = None
         # Set in main(): called with True/False as a pointer device connects/leaves.
         self.on_pointer_change = None
+        # Set in main() when [phone_link] is enabled.
+        self.phone_link = None
 
     @property
     def connection_state(self) -> dict:
         """Current connection state for API."""
         if self.host and not self._suspended:
-            return self.host.connection_state
+            state = self.host.connection_state
+            if self.phone_link:
+                links = self.phone_link.state_list()
+                state = {"connected": state["connected"] or bool(links),
+                         "connections": state["connections"] + links}
+            return state
         return {"connected": False, "connections": []}
+
+    def phone_link_host(self):
+        """The host the phone link may use right now, or None."""
+        host = self.host
+        if host is None or self._suspended or not host.radio_ready:
+            return None
+        return host
+
+    async def _end_phone_link(self, reason):
+        if self.phone_link:
+            await self.phone_link.end_all(reason)
 
     async def suspend(self):
         """Disconnect and release transport for scan/pair."""
         logger.info("Daemon suspending...")
         self._suspended = True
         self._resume_event.clear()
+        await self._end_phone_link('suspend')
 
         # Cancel the host task first — this stops host.run()'s connect loop
         if self._host_task and not self._host_task.done():
@@ -155,7 +175,8 @@ class HIDDaemon:
                     break
 
             if not self._has_devices(log_details=True) \
-                    and not config.media_remote_enabled:
+                    and not config.media_remote_enabled \
+                    and not config.phone_link_enabled:
                 logger.info("No devices configured, waiting for pairing...")
                 self._resume_event.clear()
                 await self._resume_event.wait()
@@ -203,6 +224,8 @@ class HIDDaemon:
                 # here avoids a race where both paths run host.cleanup() in
                 # parallel and deadlock on transport/connection teardown.
                 if self.host and not self._suspended:
+                    await self._end_phone_link(
+                        'restart' if self.running else 'shutdown')
                     try:
                         await self.host.cleanup()
                     except Exception:
@@ -235,6 +258,7 @@ class HIDDaemon:
         self.running = False
         # Wake up if suspended (waiting on _resume_event)
         self._resume_event.set()
+        await self._end_phone_link('shutdown')
         if self.host:
             try:
                 await self.host.cleanup()
@@ -277,6 +301,16 @@ async def main():
     monitor.start()
     log.info("Watching powerd for system suspend")
 
+    if config.phone_link_enabled:
+        daemon.phone_link = PhoneLinkServer(
+            config.phone_link_port, daemon.phone_link_host,
+            PeerRegistry(config.phone_link_peers_file))
+        try:
+            await daemon.phone_link.start()
+        except OSError as e:
+            log.error(f"Phone link could not listen on port {config.phone_link_port}: {errstr(e)}")
+            daemon.phone_link = None
+
     # Signal handling
     shutdown = asyncio.Event()
 
@@ -305,6 +339,8 @@ async def main():
             except asyncio.CancelledError:
                 pass
 
+    if daemon.phone_link:
+        await daemon.phone_link.close()
     monitor.stop()
     server.shutdown()
     logger.info("Daemon stopped")

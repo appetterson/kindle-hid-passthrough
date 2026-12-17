@@ -330,10 +330,14 @@ class BLEMixin:
                 raw = getattr(response.return_parameters, 'data', response.return_parameters)
                 raise HCI_Error((raw[0] if raw else 0) or HCI_UNSPECIFIED_ERROR_ERROR)
 
+            # The phone link asking for the radio ends the window early, like a timeout.
+            wanted = asyncio.ensure_future(self._radio_wanted.wait())
             try:
-                return await asyncio.wait_for(asyncio.shield(pending), timeout=window)
-            except asyncio.TimeoutError:
-                return None
+                await asyncio.wait({pending, wanted}, timeout=window,
+                                   return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                wanted.cancel()
+            return pending.result() if pending.done() else None
 
         finally:
             if not pending.done():

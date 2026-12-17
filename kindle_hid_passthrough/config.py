@@ -179,6 +179,11 @@ class Config:
 
         self.media_remote_enabled = self._getboolean('media_remote', 'enabled', True)
 
+        # Phone link: GATT client pipe on localhost (docs/phone-link.md)
+        self.phone_link_enabled = self._getboolean('phone_link', 'enabled', False)
+        self.phone_link_port = self._getint('phone_link', 'port', 8324)
+        self.phone_link_peers_file = os.path.join(self.cache_dir, 'phone_link_peers.json')
+
     def _detect_transport(self) -> str:
         """Auto-detect HCI transport from Kindle hardware.
 

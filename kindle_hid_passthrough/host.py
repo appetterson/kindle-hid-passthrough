@@ -2,6 +2,7 @@
 """HID Host — runs BLE + Classic handlers on a single Bumble device."""
 
 import asyncio
+import contextlib
 import time
 from dataclasses import dataclass
 from typing import List, Optional
@@ -30,6 +31,7 @@ from device_cache import DeviceCache
 from logging_utils import errstr, log
 from media_remote import MEDIA_REMOTE_COD, MediaRemote
 from pairing import create_keystore, create_pairing_config, install_legacy_pin_handler
+from phone_link import PeerRegistry
 from transport import create_bumble_device
 from uhid_handler import (
     Bus,
@@ -212,6 +214,38 @@ class HIDHost(ClassicMixin, BLEMixin):
 
         self._sessions_changed = None
         self._radio_lock = None
+        # Set while the phone link waits for the radio, so a BLE HID connect
+        # window ends early instead of making it wait out the full window.
+        self._radio_wanted = asyncio.Event()
+        self.phone_link_active = False
+        self.phone_link_peers = PeerRegistry(config.phone_link_peers_file)
+
+    @property
+    def radio_ready(self) -> bool:
+        """Powered on and serving, so the phone link may use the radio."""
+        return self.device is not None and self._radio_lock is not None
+
+    @contextlib.asynccontextmanager
+    async def exclusive_radio(self):
+        """Hold the radio for scanning or connecting on behalf of the phone link."""
+        self._radio_wanted.set()
+        try:
+            async with self._radio_lock:
+                self._radio_wanted.clear()
+                yield
+        finally:
+            self._radio_wanted.clear()
+
+    async def refresh_resolving_list(self):
+        """Reload address resolution after a new bond, keeping privacy modes."""
+        async with self.exclusive_radio():
+            await self.device.refresh_resolving_list()
+            if self.device.address_resolution_offload:
+                await self._set_device_privacy_modes()
+
+    def set_phone_link_active(self, active: bool):
+        self.phone_link_active = active
+        self._notify_sessions_changed()
 
     @property
     def connection_state(self) -> dict:
@@ -367,7 +401,8 @@ class HIDHost(ClassicMixin, BLEMixin):
         def configure(device):
             device.classic_enabled = (bool(self.classic_devices)
                                       or bool(self.media_remote))
-            device.le_enabled = bool(self.ble_devices)
+            device.le_enabled = (bool(self.ble_devices)
+                                 or config.phone_link_enabled)
             device.discoverable = False
             if pairing:
                 # No inbound links while pairing; run mode re-enables page scan.
@@ -436,11 +471,15 @@ class HIDHost(ClassicMixin, BLEMixin):
         self._keystore_addresses = set()
         self._keystore_address_types = {}
         if self.keystore:
+            # Phone link bonds share the key store but are not HID devices.
+            phone_link_peers = self.phone_link_peers.load()
             try:
                 keys = await self.keystore.get_all()
                 if keys:
                     for entry in keys:
                         addr = str(entry[0]) if isinstance(entry, (list, tuple)) else str(entry)
+                        if normalize_addr(addr) in phone_link_peers:
+                            continue
                         self._keystore_addresses.add(normalize_addr(addr))
                         pairing_keys = entry[1] if isinstance(entry, (list, tuple)) and len(entry) > 1 else None
                         if pairing_keys is not None and pairing_keys.address_type is not None:
@@ -500,6 +539,11 @@ class HIDHost(ClassicMixin, BLEMixin):
                 name="ble_battery_poller"
             ))
 
+        if config.phone_link_enabled:
+            # Keeps the radio up for the phone link when nothing else needs it.
+            tasks.append(asyncio.create_task(
+                asyncio.Event().wait(), name="phone_link"))
+
         if not tasks:
             log.error("No devices configured")
             return
@@ -539,7 +583,8 @@ class HIDHost(ClassicMixin, BLEMixin):
             self._sessions_changed.clear()
             media_alive = bool(self.media_remote
                                and self.media_remote.connections)
-            if self.sessions or media_alive or had_session:
+            if self.sessions or media_alive or self.phone_link_active \
+                    or had_session:
                 had_session = True
                 await self._sessions_changed.wait()
                 continue
